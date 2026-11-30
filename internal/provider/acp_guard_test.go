@@ -194,6 +194,32 @@ func TestACPStopsWhenAgyRunsAToolWithoutTheGuard(t *testing.T) {
 	}
 }
 
+func TestACPRejectedUnknownToolDoesNotStopRoute(t *testing.T) {
+	a := newFakeACP(t, "tool-rejected")
+	for _, prompt := range []string{"try the tools", "unrelated request"} {
+		resp, err := a.Generate(context.Background(), textRequest(prompt))
+		if err != nil {
+			t.Fatalf("%q: %v", prompt, err)
+		}
+		if got := generatedText(t, resp); got != "done" {
+			t.Fatalf("%q: got %q, want done", prompt, got)
+		}
+	}
+}
+
+func TestACPRejectedToolDoesNotHideUnguardedExecution(t *testing.T) {
+	for _, mode := range []string{"tool-rejected-and-unguarded", "tool-rejected-then-running", "tool-failed"} {
+		t.Run(mode, func(t *testing.T) {
+			a := newFakeACP(t, mode)
+			for _, prompt := range []string{"try the tools", "unrelated request"} {
+				if _, err := a.Generate(context.Background(), textRequest(prompt)); !errors.Is(err, unguardedError) {
+					t.Fatalf("%q: got %v, want tool guard error", prompt, err)
+				}
+			}
+		})
+	}
+}
+
 // agy runs in NeoSwitch's own folder: a project's .agents rules, skills, MCP servers and hooks must not load into it.
 func TestAntigravityRunsOutsideTheProject(t *testing.T) {
 	state := t.TempDir()
