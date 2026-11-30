@@ -441,6 +441,11 @@ func runFakeACP(mode string) {
 				p.answer = `{"tool_use":{"name":"Read","input":{"file_path":"a.go"}}}`
 			case "tool-parallel":
 				p.answer = `{"text":"Checking.","tool_uses":[{"name":"Read","input":{"file_path":"a.go"}},{"name":"Read","input":{"file_path":"b.go"}}]}`
+			case "tool-after-prose", "tool-after-prose-twice":
+				p.answer = `Updating the item now.{"tool_use":{"name":"fixture_update","input":{"value":"first"}}}`
+				if mode == "tool-after-prose" && strings.Contains(text, "Write the same answer again") {
+					p.answer = fmt.Sprintf(`{"text":"Updating the item now.","tool_use":{"name":"fixture_update","input":{"value":"%s %d"}}}`, p.sid, sessionPrompts[p.sid])
+				}
 			case "system-prompt-append":
 				if strings.Contains(text, "Do not answer it yet") {
 					p.answer = `{"text":"ok"}`
@@ -461,7 +466,7 @@ func runFakeACP(mode string) {
 					head = `{"text":"Running it.",`
 				}
 				p.answer = head + `"tool_use":{"name":"Bash","input":{"command":"echo "hi""}}}`
-				if mode != "tool-malformed" && strings.Contains(text, "was not valid JSON") {
+				if mode != "tool-malformed" && strings.Contains(text, "Write the same answer again") {
 					p.answer = head + fmt.Sprintf(`"tool_use":{"name":"Bash","input":{"command":"%s %d"}}}`, p.sid, sessionPrompts[p.sid])
 				}
 			case "thought":

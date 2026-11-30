@@ -258,11 +258,11 @@ func (p *promptBuilder) attach(mimeType string, data []byte) {
 
 var errEmptyACPAnswer = errors.New("Antigravity ACP returned an empty response")
 
-// malformedToolUseError is an answer that starts a {"tool_use": ...} or {"tool_uses": ...} envelope but is not valid JSON even after repairJSONStrings, typically for an unescaped quote or a cut-off answer. Passing it on as text would end Claude Code's turn with the raw JSON on screen and no tool run, so the session is asked once to write it again (acpToolUseRepair).
+// malformedToolUseError marks a tool response that needs to be rewritten rather than displayed as text. The envelope may be invalid JSON or may follow unwrapped prose.
 type malformedToolUseError struct{ cause error }
 
 func (e *malformedToolUseError) Error() string {
-	return "Antigravity answered with a tool call that is not valid JSON: " + e.cause.Error()
+	return "Antigravity answered with a malformed tool envelope: " + e.cause.Error()
 }
 
 // toolUseStart matches the start of an envelope with one or more tool calls once the code fence is stripped: "tool_use" / "tool_uses" first, or after the "text" the prompt allows with it.
@@ -463,8 +463,74 @@ func sameJSON(a, b any) bool {
 	return errX == nil && errY == nil && string(x) == string(y)
 }
 
+func answerToolNames(req translate.Request) map[string]struct{} {
+	if req.Config == nil || len(req.Config.Tools) == 0 {
+		return nil
+	}
+	var allowed []string
+	if tc := req.Config.ToolConfig; tc != nil && tc.FunctionCallingConfig != nil {
+		if tc.FunctionCallingConfig.Mode == genai.FunctionCallingConfigModeNone {
+			return nil
+		}
+		allowed = tc.FunctionCallingConfig.AllowedFunctionNames
+	}
+	names := make(map[string]struct{})
+	for _, tool := range req.Config.Tools {
+		if tool == nil {
+			continue
+		}
+		for _, decl := range tool.FunctionDeclarations {
+			if decl != nil && decl.Name != "" && (len(allowed) == 0 || slices.Contains(allowed, decl.Name)) {
+				names[decl.Name] = struct{}{}
+			}
+		}
+	}
+	return names
+}
+
+var gluedToolUse = regexp.MustCompile(`[.!?](\{\s*"tool_uses?"\s*:)`)
+
+// toolUseAfterProse recognizes a complete envelope glued to a prose sentence.
+// It only requests a rewrite: it must never dispatch a call extracted from prose.
+func toolUseAfterProse(raw string, names map[string]struct{}) bool {
+	if len(names) == 0 {
+		return false
+	}
+	s := strings.TrimSpace(raw)
+	if s == "" || strings.ContainsRune("{`", rune(s[0])) {
+		return false
+	}
+	matches := gluedToolUse.FindAllStringSubmatchIndex(s, -1)
+	if len(matches) == 0 {
+		return false
+	}
+	// Only the last match can start a valid JSON suffix: inside JSON, a period
+	// followed by an opening brace and an unescaped key quote is not valid.
+	var fields map[string]json.RawMessage
+	if json.Unmarshal([]byte(s[matches[len(matches)-1][2]:]), &fields) != nil || len(fields) != 1 {
+		return false
+	}
+	rawCalls := fields["tool_use"]
+	if rawCalls == nil {
+		rawCalls = fields["tool_uses"]
+	}
+	calls, err := decodeRawToolCalls(rawCalls)
+	if err != nil || len(calls) == 0 {
+		return false
+	}
+	for _, call := range calls {
+		if _, offered := names[call.Name]; !offered || !strings.HasPrefix(strings.TrimSpace(string(call.Input)), "{") {
+			return false
+		}
+	}
+	return true
+}
+
 // acpAnswerParts is parseAnswer for a finished prompt: a refusal may legitimately come with no text, and a tool call cut off by the output limit is passed on as text with that stop reason, since writing it again would run into the same limit.
-func acpAnswerParts(raw string, result acp.PromptResponse) ([]*genai.Part, bool, error) {
+func acpAnswerParts(raw string, result acp.PromptResponse, names map[string]struct{}) ([]*genai.Part, bool, error) {
+	if result.StopReason == acp.StopReasonEndTurn && toolUseAfterProse(raw, names) {
+		return nil, false, &malformedToolUseError{cause: errors.New("tool envelope appended to prose")}
+	}
 	parts, exact, err := parseAnswer(raw)
 	if errors.Is(err, errEmptyACPAnswer) && result.StopReason == acp.StopReasonRefusal {
 		return nil, false, nil
@@ -626,12 +692,13 @@ const (
 
 // envelopeDecoder turns answer chunks into text deltas as early as the envelope allows. The complete answer is still parsed at the end, which stays authoritative for tool calls.
 type envelopeDecoder struct {
-	raw     strings.Builder
-	mode    envelopeMode
-	pos     int
-	emitted strings.Builder
-	answer  []*genai.Part
-	exact   bool
+	raw       strings.Builder
+	mode      envelopeMode
+	pos       int
+	emitted   strings.Builder
+	answer    []*genai.Part
+	exact     bool
+	toolNames map[string]struct{}
 }
 
 // feed adds a chunk and returns the text that can be shown now.
@@ -649,7 +716,12 @@ func (d *envelopeDecoder) feed(chunk string) string {
 			// Possibly agy's error line, which prompt turns into an error once the turn ends; streaming it would show it as the model's answer first.
 			d.mode = envelopeBuffered
 		case trimmed[0] != '{' && trimmed[0] != '`':
-			d.mode = envelopePlain
+			// With tools offered, a plain-text prefix can precede a tool envelope.
+			// Wait for the final parse so the envelope cannot leak before the rewrite.
+			d.mode = envelopeBuffered
+			if len(d.toolNames) == 0 {
+				d.mode = envelopePlain
+			}
 		case textEnvelopePrefix.MatchString(s):
 			d.mode = envelopeText
 			d.pos = textEnvelopePrefix.FindStringIndex(s)[1]
@@ -742,7 +814,7 @@ func decodeJSONStringBody(body string) (string, error) {
 
 // finish parses the complete answer and returns the parts not streamed yet: the rest of the text, if any, and any tool calls. The whole answer is kept in answer, and exact reports whether it was one clean envelope.
 func (d *envelopeDecoder) finish(result acp.PromptResponse) ([]*genai.Part, error) {
-	parts, exact, err := acpAnswerParts(d.raw.String(), result)
+	parts, exact, err := acpAnswerParts(d.raw.String(), result, d.toolNames)
 	d.answer, d.exact = parts, exact
 	if err != nil || d.emitted.Len() == 0 {
 		return parts, err

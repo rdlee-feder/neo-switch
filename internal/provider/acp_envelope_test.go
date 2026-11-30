@@ -75,6 +75,90 @@ func TestParseAnswerReportsAMalformedToolCall(t *testing.T) {
 	}
 }
 
+func TestACPRewritesAToolCallAppendedToPlainText(t *testing.T) {
+	req := textRequest("Update the fixture item.")
+	req.Config = &genai.GenerateContentConfig{Tools: []*genai.Tool{{FunctionDeclarations: []*genai.FunctionDeclaration{{Name: "fixture_update"}}}}}
+	for _, stream := range []bool{false, true} {
+		name := "generate"
+		if stream {
+			name = "stream"
+		}
+		for _, twice := range []bool{false, true} {
+			mode := "tool-after-prose"
+			if twice {
+				mode += "-twice"
+			}
+			t.Run(name+"/"+mode, func(t *testing.T) {
+				a := newFakeACP(t, mode)
+				var parts []*genai.Part
+				var err error
+				collect := func(resp *genai.GenerateContentResponse, callErr error) {
+					if resp != nil {
+						parts = append(parts, resp.Candidates[0].Content.Parts...)
+					}
+					if callErr != nil {
+						err = callErr
+					}
+				}
+				if stream {
+					for resp, callErr := range a.Stream(context.Background(), req) {
+						collect(resp, callErr)
+					}
+				} else {
+					collect(a.Generate(context.Background(), req))
+				}
+				if twice {
+					var retryable *translate.RetryableError
+					if !errors.As(err, &retryable) || len(parts) != 0 {
+						t.Fatalf("parts=%v, err=%v; want a retryable error with no visible envelope", parts, err)
+					}
+					return
+				}
+				if err != nil || len(parts) != 2 || parts[0].Text != "Updating the item now." {
+					t.Fatalf("parts=%v, err=%v; want clean text and a new tool call", parts, err)
+				}
+				call := parts[1].FunctionCall
+				if call == nil || call.Name != "fixture_update" || call.Args["value"] != "sx 2" {
+					t.Fatalf("call=%v; want the same session's second answer, not the original call", call)
+				}
+			})
+		}
+	}
+}
+
+func TestACPKeepsToolExamplesAsText(t *testing.T) {
+	envelope := `{"tool_use":{"name":"fixture_update","input":{}}}`
+	offered := map[string]struct{}{"fixture_update": {}}
+	for _, tc := range []struct {
+		name, text string
+		names      map[string]struct{}
+	}{
+		{"fenced example", "Example:\n```json\n" + envelope + "\n```", offered},
+		{"inline example", "Example: `" + envelope + "`", offered},
+		{"plain prose", "The item was updated.", offered},
+		{"unoffered name", "Example." + envelope, map[string]struct{}{"other": {}}},
+		{"tools disabled", "Example." + envelope, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := envelopeDecoder{toolNames: tc.names}
+			first := d.feed(tc.text)
+			parts, err := d.finish(acp.PromptResponse{StopReason: acp.StopReasonEndTurn})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, part := range parts {
+				if part.FunctionCall != nil {
+					t.Fatal("an example must not become a tool call")
+				}
+				first += part.Text
+			}
+			if first != tc.text {
+				t.Fatalf("text changed: %q, want %q", first, tc.text)
+			}
+		})
+	}
+}
+
 // The streamed text of an envelope with stray backslashes is what parseAnswer reads, so nothing is lost or repeated at the end.
 func TestEnvelopeDecoderStreamsStrayBackslashes(t *testing.T) {
 	for _, answer := range []string{
@@ -189,7 +273,7 @@ func TestHistoryKeyIgnoresTheInputClaudeCodeEchoesForAToolCall(t *testing.T) {
 // A tool call cut off by the output limit is not written again, which would run into the same limit: it is passed on as text with that stop reason, as before.
 func TestACPAnswerPartsPassesOnAToolCallCutOffByTheOutputLimit(t *testing.T) {
 	raw := `{"tool_use":{"name":"Write","input":{"content":"long`
-	parts, exact, err := acpAnswerParts(raw, acp.PromptResponse{StopReason: acp.StopReasonMaxTokens})
+	parts, exact, err := acpAnswerParts(raw, acp.PromptResponse{StopReason: acp.StopReasonMaxTokens}, nil)
 	if err != nil || exact || len(parts) != 1 || parts[0].Text != raw {
 		t.Fatalf("parts=%#v exact=%v err=%v", parts, exact, err)
 	}
