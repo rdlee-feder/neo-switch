@@ -326,12 +326,6 @@ func decodeRawToolCalls(raw json.RawMessage) ([]acpToolCall, error) {
 
 // parseAnswer parses the JSON envelope the prompt asks for, and reports whether the answer was exactly one clean envelope. An answer that is not JSON at all is passed through as text, since a readable answer beats an error. Models sometimes write more than one top-level object, typically repeating a tool call; the objects are read in order, their texts joined, and only tool calls from the first object carrying calls are kept, because a second top-level object with a different call comes from a model that lost track. Exact duplicate calls within a single tool_uses array are also deduplicated and mark exact = false so the session is not reused with mismatched call counts. Multi-object or non-JSON answers are likewise not exact.
 func parseAnswer(raw string) ([]*genai.Part, bool, error) {
-	return parseAnswerWithTextRepair(raw, false)
-}
-
-var errMalformedACPText = errors.New("Antigravity returned a malformed ACP text envelope")
-
-func parseAnswerWithTextRepair(raw string, textRepair bool) ([]*genai.Part, bool, error) {
 	if strings.TrimSpace(raw) == "" {
 		return nil, false, errEmptyACPAnswer
 	}
@@ -346,10 +340,17 @@ func parseAnswerWithTextRepair(raw string, textRepair bool) ([]*genai.Part, bool
 			return nil, false, &malformedToolUseError{cause: err}
 		}
 	}
-	if len(envelopes) == 0 {
-		if textRepair && (textEnvelopePrefix.MatchString(clean) || textEnvelopePrefix.MatchString(raw)) {
-			return nil, false, errMalformedACPText
+	if len(envelopes) == 0 && textEnvelopePrefix.MatchString(clean) {
+		if toolKeyAfterText.MatchString(clean) {
+			// The text before a tool call holds an unescaped quote; only the model can tell where its tool call starts.
+			return nil, false, &malformedToolUseError{cause: errors.New("a quote inside the text is not escaped")}
 		}
+		if text, ok := textWithStrayQuotes(clean); ok {
+			acpLogger.Warn("Antigravity left quotes unescaped in its text; reading them as part of the text")
+			return []*genai.Part{{Text: text}}, true, nil
+		}
+	}
+	if len(envelopes) == 0 {
 		acpLogger.Warn("Antigravity answered without the JSON envelope; passing it on as text")
 		return []*genai.Part{{Text: raw}}, false, nil
 	}
@@ -422,6 +423,24 @@ func hasMatchingCall(calls []*genai.Part, name string, input map[string]any) boo
 	return false
 }
 
+var (
+	// textEnvelopeEnd is the closing quote and brace that end a {"text": ...} answer.
+	textEnvelopeEnd = regexp.MustCompile(`"\s*\}\s*$`)
+	// toolKeyAfterText is a "tool_use" or "tool_uses" key following a string, as after the text of an envelope with tool calls.
+	toolKeyAfterText = regexp.MustCompile(`"\s*,\s*"tool_uses?"\s*:`)
+)
+
+// textWithStrayQuotes reads a {"text": ...} answer that is not JSON because the model left quotes in its text unescaped. The text is only shown, so the quotes are resolved here instead of asking the model to write the whole answer again: the quote that ends the string is the last one, right before the closing brace at the end of the answer. ok is false when clean is not such an answer, for example when it was cut off.
+func textWithStrayQuotes(clean string) (string, bool) {
+	head := textEnvelopePrefix.FindStringIndex(clean)
+	end := textEnvelopeEnd.FindStringIndex(clean)
+	if head == nil || end == nil || end[0] < head[1] {
+		return "", false
+	}
+	text, err := decodeJSONStringBody(clean[head[1]:end[0]])
+	return text, err == nil
+}
+
 // decodeEnvelopes reads the JSON objects at the start of s, one after another. complete is false when something other than another object follows them; err says what.
 func decodeEnvelopes(s string) ([]acpEnvelope, bool, error) {
 	decoder := json.NewDecoder(strings.NewReader(s))
@@ -474,7 +493,7 @@ func sameJSON(a, b any) bool {
 
 // acpAnswerParts is parseAnswer for a finished prompt: a refusal may legitimately come with no text, and a tool call cut off by the output limit is passed on as text with that stop reason, since writing it again would run into the same limit.
 func acpAnswerParts(raw string, result acp.PromptResponse) ([]*genai.Part, bool, error) {
-	parts, exact, err := parseAnswerWithTextRepair(raw, result.StopReason == acp.StopReasonEndTurn)
+	parts, exact, err := parseAnswer(raw)
 	if errors.Is(err, errEmptyACPAnswer) && result.StopReason == acp.StopReasonRefusal {
 		return nil, false, nil
 	}
@@ -483,31 +502,6 @@ func acpAnswerParts(raw string, result acp.PromptResponse) ([]*genai.Part, bool,
 		return []*genai.Part{{Text: raw}}, false, nil
 	}
 	return parts, exact, err
-}
-
-// strictTextRewrite accepts exactly one object with one text string. Token reads
-// detect duplicate keys; unlike normal answers, rewrites get no lenient parsing.
-func strictTextRewrite(raw string) (string, bool) {
-	if !utf8.ValidString(raw) {
-		return "", false
-	}
-	d := json.NewDecoder(strings.NewReader(raw))
-	if token, err := d.Token(); err != nil || token != json.Delim('{') {
-		return "", false
-	}
-	if token, err := d.Token(); err != nil || token != "text" {
-		return "", false
-	}
-	token, err := d.Token()
-	text, ok := token.(string)
-	if err != nil || !ok || text == "" {
-		return "", false
-	}
-	if token, err := d.Token(); err != nil || token != json.Delim('}') {
-		return "", false
-	}
-	_, err = d.Token()
-	return text, errors.Is(err, io.EOF)
 }
 
 func stripCodeFence(raw string) string {
@@ -713,6 +707,15 @@ scan:
 	for end < len(s) {
 		switch s[end] {
 		case '"':
+			// A quote ends the text only where a closing brace or the comma before a tool call can follow it; any other quote is one the model did not escape. Hold it until the next character decides.
+			next := strings.TrimLeftFunc(s[end+1:], unicode.IsSpace)
+			if next == "" {
+				break scan
+			}
+			if next[0] != '}' && next[0] != ',' {
+				end++
+				continue
+			}
 			closed = true
 			break scan
 		case '\\':
@@ -767,10 +770,26 @@ func escapeLength(s string) int {
 	return 12
 }
 
-// decodeJSONStringBody decodes the inside of a JSON string literal the way parseAnswer does, accepting raw control characters and stray backslashes. body never holds an unescaped quote, because decodeText stops before the closing one.
+// decodeJSONStringBody decodes the inside of a JSON string literal the way parseAnswer does, accepting raw control characters, stray backslashes and quotes the model did not escape; the caller has already found where the string ends.
 func decodeJSONStringBody(body string) (string, error) {
+	var quoted strings.Builder
+	quoted.WriteByte('"')
+	for i := 0; i < len(body); i++ {
+		switch {
+		case body[i] == '\\' && i+1 < len(body):
+			quoted.WriteString(body[i : i+2])
+			i++
+		case body[i] == '\\':
+			quoted.WriteString(`\\`)
+		case body[i] == '"':
+			quoted.WriteString(`\"`)
+		default:
+			quoted.WriteByte(body[i])
+		}
+	}
+	quoted.WriteByte('"')
 	var text string
-	err := json.Unmarshal([]byte(repairJSONStrings(`"`+body+`"`)), &text)
+	err := json.Unmarshal([]byte(repairJSONStrings(quoted.String())), &text)
 	return text, err
 }
 
