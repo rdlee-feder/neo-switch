@@ -162,6 +162,8 @@ func runFakeACP(mode string) {
 		stop := "end_turn"
 		if mode == "refusal" {
 			stop = "refusal"
+		} else if mode == "text-rewrite-max-tokens" {
+			stop = "max_tokens"
 		}
 		if p.thought != "" {
 			for _, part := range strings.Split(p.thought, "|") {
@@ -453,6 +455,32 @@ func runFakeACP(mode string) {
 					})
 					env, _ := json.Marshal(map[string]string{"text": string(payload)})
 					p.answer = string(env)
+				}
+			case "text-rewrite", "text-rewrite-empty", "text-rewrite-invalid", "text-rewrite-tool", "text-rewrite-tools", "text-rewrite-extra", "text-rewrite-duplicate", "text-rewrite-trailing", "text-rewrite-mixed", "text-rewrite-divergent", "text-rewrite-max-tokens":
+				p.answer = `{"text":"line one\nsay "hi""}`
+				if sessionPrompts[p.sid] == 2 && strings.Contains(text, "text-only rewrite") {
+					switch mode {
+					case "text-rewrite":
+						p.answer = `{"text":"line one\nsay \"hi\""}`
+					case "text-rewrite-empty":
+						p.answer = `{"text":""}`
+					case "text-rewrite-tool":
+						p.answer = `{"tool_use":{"name":"Synthetic","input":{}}}`
+					case "text-rewrite-tools":
+						p.answer = `{"text":"line one\nsay hi","tool_uses":[]}`
+					case "text-rewrite-extra":
+						p.answer = `{"text":"line one\nsay hi","extra":null}`
+					case "text-rewrite-duplicate":
+						p.answer = `{"text":"line one\nsay hi","text":"line one\nsay hi"}`
+					case "text-rewrite-trailing":
+						p.answer = `{"text":"line one\nsay hi"}{"tool_use":{"name":"Synthetic","input":{}}}`
+					case "text-rewrite-mixed":
+						p.answer = "Here is the rewrite:\n" + `{"text":"line one\nsay hi"}`
+					case "text-rewrite-divergent":
+						p.answer = `{"text":"a different line\nsay hi"}`
+					}
+				} else if sessionPrompts[p.sid] > 1 {
+					p.answer = `{"text":"line one\nsay unexpected extra prompt"}`
 				}
 			case "tool-malformed", "tool-malformed-once", "text-tool-malformed-once":
 				// A tool call with unescaped quotes; asked to write it again, the -once fakes answer with the session and its prompt count. The text- fake writes text before the call.
@@ -1332,6 +1360,80 @@ func TestModelNotOfferedIsUnavailable(t *testing.T) {
 	for _, want := range append([]string{"does not offer gemini-not-in-plan", "GEMINI_MODEL", "/neoswitch:off"}, fakeModels...) {
 		if !strings.Contains(unavailable.Message, want) {
 			t.Fatalf("message %q lacks %q", unavailable.Message, want)
+		}
+	}
+}
+
+func TestACPMalformedTextRewrite(t *testing.T) {
+	const prefix = "line one\nsay "
+	for _, stream := range []bool{false, true} {
+		for _, tc := range []struct {
+			mode, want, wantError string
+			finish                genai.FinishReason
+		}{
+			{mode: "text-rewrite", want: prefix + `"hi"`, finish: genai.FinishReasonStop},
+			{mode: "text-rewrite-empty", wantError: "text-only rewrite"},
+			{mode: "text-rewrite-invalid", wantError: "text-only rewrite"},
+			{mode: "text-rewrite-tool", wantError: "text-only rewrite"},
+			{mode: "text-rewrite-tools", wantError: "text-only rewrite"},
+			{mode: "text-rewrite-extra", wantError: "text-only rewrite"},
+			{mode: "text-rewrite-duplicate", wantError: "text-only rewrite"},
+			{mode: "text-rewrite-trailing", wantError: "text-only rewrite"},
+			{mode: "text-rewrite-mixed", wantError: "text-only rewrite"},
+			{mode: "text-rewrite-divergent", want: "a different line\nsay hi", finish: genai.FinishReasonStop},
+			{mode: "text-rewrite-max-tokens", want: `{"text":"line one\nsay "hi""}`, finish: genai.FinishReasonMaxTokens},
+		} {
+			t.Run(fmt.Sprintf("%s/stream=%t", tc.mode, stream), func(t *testing.T) {
+				a := newFakeACP(t, tc.mode)
+				ctx, req := context.Background(), textRequest("synthetic text")
+				var got strings.Builder
+				var finish genai.FinishReason
+				collect := func(resp *genai.GenerateContentResponse) {
+					if resp == nil {
+						return
+					}
+					for _, candidate := range resp.Candidates {
+						finish = candidate.FinishReason
+						for _, part := range candidate.Content.Parts {
+							if part.FunctionCall != nil {
+								t.Fatalf("forwarded tool during text rewrite: %v", part.FunctionCall)
+							}
+							got.WriteString(part.Text)
+						}
+					}
+				}
+				var err error
+				want, wantError := tc.want, tc.wantError
+				if stream {
+					for resp, streamErr := range a.Stream(ctx, req) {
+						collect(resp)
+						if streamErr != nil {
+							err = streamErr
+						}
+					}
+					if tc.mode == "text-rewrite-divergent" {
+						wantError = "prefix"
+					}
+					if wantError != "" || tc.mode == "text-rewrite-max-tokens" {
+						want = prefix
+					}
+				} else {
+					var resp *genai.GenerateContentResponse
+					resp, err = a.Generate(ctx, req)
+					collect(resp)
+				}
+				if wantError != "" {
+					var retryable *translate.RetryableError
+					if !errors.As(err, &retryable) || !strings.Contains(err.Error(), wantError) {
+						t.Errorf("error = %v, want retryable error containing %q", err, wantError)
+					}
+				} else if err != nil || finish != tc.finish {
+					t.Errorf("error = %v, finish = %q, want no error and %q", err, finish, tc.finish)
+				}
+				if got.String() != want {
+					t.Errorf("answer = %q, want %q", got.String(), want)
+				}
+			})
 		}
 	}
 }

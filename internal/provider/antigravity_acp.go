@@ -213,7 +213,10 @@ func (a *AntigravityACP) Generate(ctx context.Context, req translate.Request) (*
 		return nil, err
 	}
 	parts, exact, err := acpAnswerParts(raw.String(), x.result)
-	if malformed := (*malformedToolUseError)(nil); errors.As(err, &malformed) {
+	if errors.Is(err, errMalformedACPText) {
+		parts, err = a.rewriteText(ctx, x, req, "")
+		exact = false
+	} else if malformed := (*malformedToolUseError)(nil); errors.As(err, &malformed) {
 		raw.Reset()
 		if err := a.repairToolUse(ctx, x, req, malformed, func(text string) { raw.WriteString(text) }); err != nil {
 			return nil, err
@@ -221,6 +224,9 @@ func (a *AntigravityACP) Generate(ctx context.Context, req translate.Request) (*
 		parts, _, err = acpAnswerParts(raw.String(), x.result)
 		exact = false
 		err = secondMalformed(err)
+		if errors.Is(err, errMalformedACPText) {
+			err = invalidACPTextRewrite()
+		}
 	}
 	x.end(parts, exact && err == nil)
 	if err != nil {
@@ -343,6 +349,14 @@ func (a *AntigravityACP) Stream(ctx context.Context, req translate.Request) iter
 					err = secondMalformed(err)
 					decoder.exact = false
 				}
+				if errors.Is(err, errMalformedACPText) {
+					if repaired {
+						err = invalidACPTextRewrite()
+					} else {
+						// Only the rewrite is buffered, and none of it is sent before validation.
+						parts, err = a.rewriteText(ctx, x, req, decoder.emitted.String())
+					}
+				}
 				if err != nil {
 					yield(nil, err)
 					return
@@ -459,6 +473,55 @@ func secondMalformed(err error) error {
 		return &translate.RetryableError{Message: "Antigravity answered twice with a tool call that is not valid JSON, so Claude Code could not run it. Try again, or run /neoswitch:off to continue this session on Claude."}
 	}
 	return err
+}
+
+const acpTextRewrite = `Your last text answer was not valid JSON. Make a text-only rewrite of the same answer as exactly one JSON object: {"text":"..."}. Preserve the original text, including its opening, verbatim. Escape quotes, backslashes, and newlines in the JSON string. Do not use tools or add fields, markdown fences, or any other output.`
+
+func invalidACPTextRewrite() error {
+	return &translate.RetryableError{Message: "Antigravity did not return a valid text-only rewrite. Please try again."}
+}
+
+// rewriteText gets one replacement on the same session, without the normal tool
+// envelope parser. The caller discards the session because it contains an extra turn.
+func (a *AntigravityACP) rewriteText(ctx context.Context, x *acpExchange, req translate.Request, emitted string) ([]*genai.Part, error) {
+	var mu sync.Mutex
+	var raw strings.Builder
+	var nonText bool
+	result, err := a.prompt(ctx, x.c, x.session, acpPiece{text: acpTextRewrite}, acp.SessionConfigValueId(strings.ToLower(string(req.ThinkingLevel))), func(update acp.SessionUpdate) {
+		mu.Lock()
+		defer mu.Unlock()
+		if update.ToolCall != nil || update.ToolCallUpdate != nil {
+			nonText = true
+		}
+		if chunk := update.AgentMessageChunk; chunk != nil {
+			if chunk.Content.Text == nil {
+				nonText = true
+			} else {
+				raw.WriteString(chunk.Content.Text.Text)
+			}
+		}
+	})
+	if err != nil {
+		return nil, err
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if nonText || result.StopReason != acp.StopReasonEndTurn {
+		return nil, invalidACPTextRewrite()
+	}
+	text, ok := strictTextRewrite(raw.String())
+	if !ok {
+		return nil, invalidACPTextRewrite()
+	}
+	tail, ok := strings.CutPrefix(text, emitted)
+	if !ok {
+		return nil, &translate.RetryableError{Message: "Antigravity's text-only rewrite did not match the already streamed prefix. Please try again."}
+	}
+	x.result = result
+	if tail == "" {
+		return nil, nil
+	}
+	return []*genai.Part{{Text: tail}}, nil
 }
 
 // acpContinued opens the prompt of a session that already holds the conversation.

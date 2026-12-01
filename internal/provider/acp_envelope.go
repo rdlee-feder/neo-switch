@@ -326,6 +326,12 @@ func decodeRawToolCalls(raw json.RawMessage) ([]acpToolCall, error) {
 
 // parseAnswer parses the JSON envelope the prompt asks for, and reports whether the answer was exactly one clean envelope. An answer that is not JSON at all is passed through as text, since a readable answer beats an error. Models sometimes write more than one top-level object, typically repeating a tool call; the objects are read in order, their texts joined, and only tool calls from the first object carrying calls are kept, because a second top-level object with a different call comes from a model that lost track. Exact duplicate calls within a single tool_uses array are also deduplicated and mark exact = false so the session is not reused with mismatched call counts. Multi-object or non-JSON answers are likewise not exact.
 func parseAnswer(raw string) ([]*genai.Part, bool, error) {
+	return parseAnswerWithTextRepair(raw, false)
+}
+
+var errMalformedACPText = errors.New("Antigravity returned a malformed ACP text envelope")
+
+func parseAnswerWithTextRepair(raw string, textRepair bool) ([]*genai.Part, bool, error) {
 	if strings.TrimSpace(raw) == "" {
 		return nil, false, errEmptyACPAnswer
 	}
@@ -341,6 +347,9 @@ func parseAnswer(raw string) ([]*genai.Part, bool, error) {
 		}
 	}
 	if len(envelopes) == 0 {
+		if textRepair && (textEnvelopePrefix.MatchString(clean) || textEnvelopePrefix.MatchString(raw)) {
+			return nil, false, errMalformedACPText
+		}
 		acpLogger.Warn("Antigravity answered without the JSON envelope; passing it on as text")
 		return []*genai.Part{{Text: raw}}, false, nil
 	}
@@ -465,7 +474,7 @@ func sameJSON(a, b any) bool {
 
 // acpAnswerParts is parseAnswer for a finished prompt: a refusal may legitimately come with no text, and a tool call cut off by the output limit is passed on as text with that stop reason, since writing it again would run into the same limit.
 func acpAnswerParts(raw string, result acp.PromptResponse) ([]*genai.Part, bool, error) {
-	parts, exact, err := parseAnswer(raw)
+	parts, exact, err := parseAnswerWithTextRepair(raw, result.StopReason == acp.StopReasonEndTurn)
 	if errors.Is(err, errEmptyACPAnswer) && result.StopReason == acp.StopReasonRefusal {
 		return nil, false, nil
 	}
@@ -474,6 +483,31 @@ func acpAnswerParts(raw string, result acp.PromptResponse) ([]*genai.Part, bool,
 		return []*genai.Part{{Text: raw}}, false, nil
 	}
 	return parts, exact, err
+}
+
+// strictTextRewrite accepts exactly one object with one text string. Token reads
+// detect duplicate keys; unlike normal answers, rewrites get no lenient parsing.
+func strictTextRewrite(raw string) (string, bool) {
+	if !utf8.ValidString(raw) {
+		return "", false
+	}
+	d := json.NewDecoder(strings.NewReader(raw))
+	if token, err := d.Token(); err != nil || token != json.Delim('{') {
+		return "", false
+	}
+	if token, err := d.Token(); err != nil || token != "text" {
+		return "", false
+	}
+	token, err := d.Token()
+	text, ok := token.(string)
+	if err != nil || !ok || text == "" {
+		return "", false
+	}
+	if token, err := d.Token(); err != nil || token != json.Delim('}') {
+		return "", false
+	}
+	_, err = d.Token()
+	return text, errors.Is(err, io.EOF)
 }
 
 func stripCodeFence(raw string) string {
