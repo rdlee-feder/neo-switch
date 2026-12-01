@@ -258,8 +258,11 @@ func (p *promptBuilder) attach(mimeType string, data []byte) {
 
 var errEmptyACPAnswer = errors.New("Antigravity ACP returned an empty response")
 
-// malformedToolUseError marks a tool response that needs to be rewritten rather than displayed as text. The envelope may be invalid JSON or may follow unwrapped prose.
-type malformedToolUseError struct{ cause error }
+// malformedToolUseError marks a tool response that needs to be rewritten rather than displayed as text: an envelope that is not valid JSON, or (afterProse) a valid one the model wrote after plain text instead of around it. Passing it on as text would end Claude Code's turn with the raw JSON on screen and no tool run, so the session is asked once to write it again (acpToolUseRepair, acpProseToolUseRepair).
+type malformedToolUseError struct {
+	cause      error
+	afterProse bool
+}
 
 func (e *malformedToolUseError) Error() string {
 	return "Antigravity answered with a malformed tool envelope: " + e.cause.Error()
@@ -491,6 +494,7 @@ func sameJSON(a, b any) bool {
 	return errX == nil && errY == nil && string(x) == string(y)
 }
 
+// answerToolNames are the tools the model may call in this request: those Claude Code offered, narrowed to the allowed ones, or none when function calling is off.
 func answerToolNames(req translate.Request) map[string]struct{} {
 	if req.Config == nil || len(req.Config.Tools) == 0 {
 		return nil
@@ -516,10 +520,13 @@ func answerToolNames(req translate.Request) map[string]struct{} {
 	return names
 }
 
-var gluedToolUse = regexp.MustCompile(`[.!?](\{\s*"tool_uses?"\s*:)`)
+// toolEnvelopeStart matches the start of a {"tool_use": ...} or {"tool_uses": ...} envelope anywhere in an answer; partialToolEnvelopeStart matches what may still become one when more chunks arrive.
+var (
+	toolEnvelopeStart        = regexp.MustCompile(`^\{\s*"tool_uses?"\s*:`)
+	partialToolEnvelopeStart = regexp.MustCompile(`^\{\s*(?:"(?:t(?:o(?:o(?:l(?:_(?:u(?:s(?:e(?:s?"?\s*)?)?)?)?)?)?)?)?)?)?$`)
+)
 
-// toolUseAfterProse recognizes a complete envelope glued to a prose sentence.
-// It only requests a rewrite: it must never dispatch a call extracted from prose.
+// toolUseAfterProse recognizes an answer of plain text followed by a complete tool envelope that runs to the end of the answer and calls only offered tools, with whatever separates the two. A fenced or inline example does not qualify, since the closing fence or backtick follows the envelope. It only leads to a rewrite: a call taken out of prose is never run, because the model may have meant an example.
 func toolUseAfterProse(raw string, names map[string]struct{}) bool {
 	if len(names) == 0 {
 		return false
@@ -528,14 +535,26 @@ func toolUseAfterProse(raw string, names map[string]struct{}) bool {
 	if s == "" || strings.ContainsRune("{`", rune(s[0])) {
 		return false
 	}
-	matches := gluedToolUse.FindAllStringSubmatchIndex(s, -1)
-	if len(matches) == 0 {
-		return false
+	for i := strings.IndexByte(s, '{'); i >= 0; i = nextByte(s, i, '{') {
+		if toolEnvelopeStart.MatchString(s[i:]) && offeredToolEnvelope(s[i:], names) {
+			return true
+		}
 	}
-	// Only the last match can start a valid JSON suffix: inside JSON, a period
-	// followed by an opening brace and an unescaped key quote is not valid.
+	return false
+}
+
+// nextByte returns the index of the next c after index i in s, or -1.
+func nextByte(s string, i int, c byte) int {
+	if j := strings.IndexByte(s[i+1:], c); j >= 0 {
+		return i + 1 + j
+	}
+	return -1
+}
+
+// offeredToolEnvelope reports whether s is exactly one JSON object with a single tool_use or tool_uses field whose calls all name offered tools and carry an object input.
+func offeredToolEnvelope(s string, names map[string]struct{}) bool {
 	var fields map[string]json.RawMessage
-	if json.Unmarshal([]byte(s[matches[len(matches)-1][2]:]), &fields) != nil || len(fields) != 1 {
+	if json.Unmarshal([]byte(s), &fields) != nil || len(fields) != 1 {
 		return false
 	}
 	rawCalls := fields["tool_use"]
@@ -554,10 +573,20 @@ func toolUseAfterProse(raw string, names map[string]struct{}) bool {
 	return true
 }
 
+// plainSafeEnd returns how much of plain answer text t can be shown now when tools are offered: everything before a "{" that starts, or may still start, a tool envelope. What follows waits for the final parse, so a tool call after prose never reaches the screen.
+func plainSafeEnd(t string) int {
+	for i := strings.IndexByte(t, '{'); i >= 0; i = nextByte(t, i, '{') {
+		if toolEnvelopeStart.MatchString(t[i:]) || partialToolEnvelopeStart.MatchString(t[i:]) {
+			return i
+		}
+	}
+	return len(t)
+}
+
 // acpAnswerParts is parseAnswer for a finished prompt: a refusal may legitimately come with no text, and a tool call cut off by the output limit is passed on as text with that stop reason, since writing it again would run into the same limit.
 func acpAnswerParts(raw string, result acp.PromptResponse, names map[string]struct{}) ([]*genai.Part, bool, error) {
 	if result.StopReason == acp.StopReasonEndTurn && toolUseAfterProse(raw, names) {
-		return nil, false, &malformedToolUseError{cause: errors.New("tool envelope appended to prose")}
+		return nil, false, &malformedToolUseError{cause: errors.New("tool call written after plain text"), afterProse: true}
 	}
 	parts, exact, err := parseAnswer(raw)
 	if errors.Is(err, errEmptyACPAnswer) && result.StopReason == acp.StopReasonRefusal {
@@ -744,12 +773,7 @@ func (d *envelopeDecoder) feed(chunk string) string {
 			// Possibly agy's error line, which prompt turns into an error once the turn ends; streaming it would show it as the model's answer first.
 			d.mode = envelopeBuffered
 		case trimmed[0] != '{' && trimmed[0] != '`':
-			// With tools offered, a plain-text prefix can precede a tool envelope.
-			// Wait for the final parse so the envelope cannot leak before the rewrite.
-			d.mode = envelopeBuffered
-			if len(d.toolNames) == 0 {
-				d.mode = envelopePlain
-			}
+			d.mode = envelopePlain
 		case textEnvelopePrefix.MatchString(s):
 			d.mode = envelopeText
 			d.pos = textEnvelopePrefix.FindStringIndex(s)[1]
@@ -763,8 +787,12 @@ func (d *envelopeDecoder) feed(chunk string) string {
 	var delta string
 	switch d.mode {
 	case envelopePlain:
-		delta = s[d.pos:]
-		d.pos = len(s)
+		end := len(s)
+		if len(d.toolNames) > 0 {
+			end = d.pos + plainSafeEnd(s[d.pos:])
+		}
+		delta = s[d.pos:end]
+		d.pos = end
 	case envelopeText:
 		delta = d.decodeText(s)
 	}

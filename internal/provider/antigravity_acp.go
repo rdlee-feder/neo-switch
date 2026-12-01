@@ -439,12 +439,19 @@ func (a *AntigravityACP) run(ctx context.Context, req translate.Request, onText,
 }
 
 // acpToolUseRepair asks a session whose answer was a malformed tool call to write it again; %s is what was wrong.
-const acpToolUseRepair = "Your last answer did not fit the response format (%s). Write the same answer again as exactly one JSON object, with no prose or markdown outside it. If you intended to invoke a tool, use {\"tool_uses\":[{\"name\":\"tool name\",\"input\":{...}},...]} or {\"tool_use\":{\"name\":\"tool name\",\"input\":{...}}}, optionally with \"text\". If you intended only to explain or show an example, put the entire answer in {\"text\":\"...\"} and do not invoke a tool. Inside JSON strings, escape every double quote as \\\" and every literal backslash as \\\\.\n\n"
+const acpToolUseRepair = "Your last answer started a tool call but was not valid JSON (%s), so Claude Code could not run it. Write the same answer again as exactly one JSON object and no markdown: {\"tool_uses\":[{\"name\":\"tool name\",\"input\":{...}},...]} or {\"tool_use\":{\"name\":\"tool name\",\"input\":{...}}}, optionally with \"text\". Inside JSON strings, escape every double quote as \\\" and every literal backslash as \\\\.\n\n"
+
+// acpProseToolUseRepair asks a session that wrote a tool call after plain text to write the answer again as one envelope. The model may have meant the call only as an example, so it may also answer with text alone.
+const acpProseToolUseRepair = "Your last answer put a tool call after plain text instead of inside the JSON object, so Claude Code could not run it. Write the same answer again as exactly one JSON object, with no prose or markdown outside it. If you intended to invoke a tool, use {\"tool_uses\":[{\"name\":\"tool name\",\"input\":{...}},...]} or {\"tool_use\":{\"name\":\"tool name\",\"input\":{...}}}, with your text in \"text\". If you intended only to explain or show an example, put the entire answer in {\"text\":\"...\"} and do not invoke a tool. Inside JSON strings, escape every double quote as \\\" and every literal backslash as \\\\.\n\n"
 
 // repairToolUse sends acpToolUseRepair to the session that wrote a malformed tool call and passes the new answer to onText. Like run, it closes the session and releases agy when it fails.
 func (a *AntigravityACP) repairToolUse(ctx context.Context, x *acpExchange, req translate.Request, malformed *malformedToolUseError, onText func(string)) error {
 	acpLogger.Warn("Antigravity answered with a malformed tool call; asking it to write the call again", "error", malformed.cause)
-	result, err := a.prompt(ctx, x.c, x.session, acpPiece{text: fmt.Sprintf(acpToolUseRepair, malformed.cause)}, acp.SessionConfigValueId(strings.ToLower(string(req.ThinkingLevel))), answerText(onText))
+	repair := fmt.Sprintf(acpToolUseRepair, malformed.cause)
+	if malformed.afterProse {
+		repair = acpProseToolUseRepair
+	}
+	result, err := a.prompt(ctx, x.c, x.session, acpPiece{text: repair}, acp.SessionConfigValueId(strings.ToLower(string(req.ThinkingLevel))), answerText(onText))
 	if err != nil {
 		x.c.closeSessions([]*acpSession{x.session})
 		x.c.release()

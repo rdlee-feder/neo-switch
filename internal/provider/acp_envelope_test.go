@@ -108,21 +108,73 @@ func TestACPRewritesAToolCallAppendedToPlainText(t *testing.T) {
 					collect(a.Generate(context.Background(), req))
 				}
 				if twice {
+					// The prose before the envelope may already be streamed; the envelope itself never is.
 					var retryable *translate.RetryableError
-					if !errors.As(err, &retryable) || len(parts) != 0 {
-						t.Fatalf("parts=%v, err=%v; want a retryable error with no visible envelope", parts, err)
+					if !errors.As(err, &retryable) || (!stream && len(parts) != 0) {
+						t.Fatalf("parts=%v, err=%v; want a retryable error", parts, err)
+					}
+					for _, part := range parts {
+						if part.FunctionCall != nil || strings.Contains(part.Text, "{") {
+							t.Fatalf("parts=%v; the envelope reached Claude Code", parts)
+						}
 					}
 					return
 				}
-				if err != nil || len(parts) != 2 || parts[0].Text != "Updating the item now." {
+				// Streamed, the prose arrives in chunks as it is written; the tool call comes last.
+				var text strings.Builder
+				for _, part := range parts[:max(len(parts)-1, 0)] {
+					text.WriteString(part.Text)
+				}
+				if err != nil || len(parts) < 2 || text.String() != "Updating the item now." {
 					t.Fatalf("parts=%v, err=%v; want clean text and a new tool call", parts, err)
 				}
-				call := parts[1].FunctionCall
+				call := parts[len(parts)-1].FunctionCall
 				if call == nil || call.Name != "fixture_update" || call.Args["value"] != "sx 2" {
 					t.Fatalf("call=%v; want the same session's second answer, not the original call", call)
 				}
 			})
 		}
+	}
+}
+
+// A tool envelope after prose is recognized whatever separates the two, and while streaming the prose is shown at once and the envelope never.
+func TestToolUseAfterProse(t *testing.T) {
+	envelope := `{"tool_use":{"name":"Read","input":{"file_path":"a.go"}}}`
+	names := map[string]struct{}{"Read": {}}
+	for _, prose := range []string{"Reading it now.", "Reading it now. ", "Reading it now.\n", "Reading it now.\n\n", "Let me read the file:", "Let me read the file:\n", "Reading it now", "Map {a} first, then "} {
+		answer := prose + envelope
+		if !toolUseAfterProse(answer, names) {
+			t.Errorf("%q: not recognized", answer)
+		}
+		d := envelopeDecoder{toolNames: names}
+		var streamed string
+		for i := range len(answer) {
+			streamed += d.feed(answer[i : i+1])
+		}
+		if streamed != prose {
+			t.Errorf("%q: streamed %q before the turn ended, want %q", answer, streamed, prose)
+		}
+		var malformed *malformedToolUseError
+		if _, err := d.finish(acp.PromptResponse{StopReason: acp.StopReasonEndTurn}); !errors.As(err, &malformed) || !malformed.afterProse {
+			t.Errorf("%q: finish err %v, want a tool call after prose", answer, err)
+		}
+	}
+	for _, answer := range []string{
+		"Reading it now." + `{"tool_use":{"name":"Read","input":{"file_path":"a.go"}}} and more`,
+		"Reading it now." + `{"tool_use":{"name":"Read","input":"a.go"}}`,
+		"Reading it now." + `{"tool_use":{"name":"Read","input":{}},"text":"x"}`,
+	} {
+		if toolUseAfterProse(answer, names) {
+			t.Errorf("%q: recognized", answer)
+		}
+	}
+	// Plain text with tools offered streams as it arrives.
+	d := envelopeDecoder{toolNames: names}
+	if got := d.feed("A plain answer with {braces} and "); got != "A plain answer with {braces} and " {
+		t.Errorf("streamed %q", got)
+	}
+	if got := d.feed("more."); got != "more." {
+		t.Errorf("streamed %q", got)
 	}
 }
 
