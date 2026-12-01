@@ -163,6 +163,8 @@ func runFakeACP(mode string) {
 		stop := "end_turn"
 		if mode == "refusal" {
 			stop = "refusal"
+		} else if mode == "text-stray-quotes-max-tokens" {
+			stop = "max_tokens"
 		}
 		if p.thought != "" {
 			for _, part := range strings.Split(p.thought, "|") {
@@ -477,6 +479,18 @@ func runFakeACP(mode string) {
 					})
 					env, _ := json.Marshal(map[string]string{"text": string(payload)})
 					p.answer = string(env)
+				}
+			case "text-stray-quotes", "text-stray-quotes-max-tokens":
+				// Text with quotes the model did not escape. A later prompt in the session answers with the session and its prompt count, so a test can tell whether the session was kept and whether another prompt was sent.
+				p.answer = `{"text":"line one\nsay "hi""}`
+				if sessionPrompts[p.sid] > 1 {
+					p.answer = fmt.Sprintf(`{"text":"%s %d"}`, p.sid, sessionPrompts[p.sid])
+				}
+			case "text-stray-quotes-tool":
+				// An unescaped quote in the text before a tool call; asked to write it again, the fake answers with the session and its prompt count.
+				p.answer = `{"text":"say "hi"","tool_use":{"name":"Read","input":{"file_path":"a.go"}}}`
+				if strings.Contains(text, "was not valid JSON") {
+					p.answer = fmt.Sprintf(`{"text":"say \"hi\"","tool_use":{"name":"Read","input":{"file_path":"%s %d"}}}`, p.sid, sessionPrompts[p.sid])
 				}
 			case "tool-malformed", "tool-malformed-once", "text-tool-malformed-once":
 				// A tool call with unescaped quotes; asked to write it again, the -once fakes answer with the session and its prompt count. The text- fake writes text before the call.
@@ -1357,5 +1371,95 @@ func TestModelNotOfferedIsUnavailable(t *testing.T) {
 		if !strings.Contains(unavailable.Message, want) {
 			t.Fatalf("message %q lacks %q", unavailable.Message, want)
 		}
+	}
+}
+
+// answerParts runs the request as Generate or Stream and returns the parts Claude Code receives, in order, with the finish reason.
+func answerParts(t *testing.T, a *AntigravityACP, req translate.Request, stream bool) ([]*genai.Part, genai.FinishReason, error) {
+	t.Helper()
+	var parts []*genai.Part
+	var finish genai.FinishReason
+	collect := func(resp *genai.GenerateContentResponse) {
+		if resp == nil {
+			return
+		}
+		for _, candidate := range resp.Candidates {
+			finish = candidate.FinishReason
+			parts = append(parts, candidate.Content.Parts...)
+		}
+	}
+	if !stream {
+		resp, err := a.Generate(context.Background(), req)
+		collect(resp)
+		return parts, finish, err
+	}
+	for resp, err := range a.Stream(context.Background(), req) {
+		collect(resp)
+		if err != nil {
+			return parts, finish, err
+		}
+	}
+	return parts, finish, nil
+}
+
+func partsText(parts []*genai.Part) string {
+	var text strings.Builder
+	for _, part := range parts {
+		text.WriteString(part.Text)
+	}
+	return text.String()
+}
+
+// Quotes the model left unescaped in a text answer are read as part of the text: no raw JSON, nothing cut off at the first quote, no second prompt, and the session is kept for the next request.
+func TestACPReadsStrayQuotesInText(t *testing.T) {
+	const want = "line one\nsay \"hi\""
+	for _, tc := range []struct {
+		mode   string
+		finish genai.FinishReason
+	}{
+		{"text-stray-quotes", genai.FinishReasonStop},
+		{"text-stray-quotes-max-tokens", genai.FinishReasonMaxTokens},
+	} {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/stream=%t", tc.mode, stream), func(t *testing.T) {
+				a := newFakeACP(t, tc.mode)
+				parts, finish, err := answerParts(t, a, textRequest("synthetic text"), stream)
+				if err != nil || partsText(parts) != want || finish != tc.finish {
+					t.Fatalf("answer %q, finish %q, err %v; want %q, %q", partsText(parts), finish, err, want, tc.finish)
+				}
+				if tc.finish != genai.FinishReasonStop {
+					return
+				}
+				next := translate.Request{Contents: []*genai.Content{
+					genai.NewContentFromText("synthetic text", genai.RoleUser),
+					genai.NewContentFromText(want, genai.RoleModel),
+					genai.NewContentFromText("next", genai.RoleUser),
+				}}
+				parts, _, err = answerParts(t, a, next, stream)
+				if err != nil || !strings.HasSuffix(partsText(parts), " 2") {
+					t.Fatalf("next answer %q, err %v; want the same session's second prompt", partsText(parts), err)
+				}
+			})
+		}
+	}
+}
+
+// An unescaped quote in the text before a tool call cannot be resolved locally: the same session writes the answer again, and the tool call reaches Claude Code.
+func TestACPRepairsAToolCallAfterTextWithStrayQuotes(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
+			a := newFakeACP(t, "text-stray-quotes-tool")
+			parts, _, err := answerParts(t, a, textRequest("synthetic text"), stream)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if partsText(parts) != `say "hi"` {
+				t.Fatalf("text %q", partsText(parts))
+			}
+			last := parts[len(parts)-1].FunctionCall
+			if last == nil || last.Name != "Read" || !strings.HasSuffix(fmt.Sprint(last.Args["file_path"]), " 2") {
+				t.Fatalf("parts %#v; want the Read call the same session wrote again", parts)
+			}
+		})
 	}
 }
