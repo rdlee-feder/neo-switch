@@ -57,7 +57,7 @@ So `agy` runs under a slim custom agent and a tool guard:
   - A hook that fails, prints something else or times out blocks the tool.
   - A deny wins over an allow from the user's own hooks.
   - `search_web` still works.
-- **Checked on every prompt:** the hook records each decision. NeoSwitch counts the decisions against the tool calls `agy` reports. A tool call without a decision means `agy` no longer runs the hook, for example after an update changed how it finds hooks. The Antigravity route then stops until the daemon restarts, and every request says why. The tool calls of that one prompt have already run by then.
+- **Checked on every prompt:** NeoSwitch compares recorded hook decisions with the tool calls `agy` reports. The only exception is `agy`'s one-shot dispatcher rejection for an unknown tool, which is reported as a failed call even though no tool ran. Ordinary failures or later updates to a rejected call still require a decision. If a call that may have run has no decision, NeoSwitch stops the Antigravity route until the daemon restarts.
 
 `search_web` runs without asking: it touches nothing on this computer, but its query reaches Google. NeoSwitch uses it for WebSearch (below). Claude Code's own tools run only in Claude Code, under its permission rules.
 

@@ -95,6 +95,7 @@ const (
 //   - history: answers "<session> <prompts in the session> <prompt bytes>", or "ok" to a part of a split conversation
 //   - model: answers "<session> <model> <thought level>"; selecting gemini-a-flash leaves only the low thought level
 //   - tool-guarded, tool-unguarded: reports a tool call of agy's own, with or without the tool guard's decision recorded, then answers "done"
+//   - tool-rejected variants, tool-failed: report unknown-tool dispatcher rejections or execution failures, with no guard record
 //   - search, search-twice: reports one or two web searches as tool calls, then answers with searchAnswerJSON; search-none answers the same without searching
 //   - quota, rate-limit, too-long: prompts fail with an internal JSON-RPC error whose message or data says why, as agy reports Google's refusals
 //
@@ -386,6 +387,29 @@ func runFakeACP(mode string) {
 			case "tool-guarded", "tool-unguarded":
 				// agy ran one of its own tools, with or without asking the tool guard first.
 				toolCall(p.sid, "call1", "read", map[string]string{"Path": "/etc/hosts"}, mode == "tool-guarded")
+				p.answer = `{"text":"done"}`
+			case "tool-rejected", "tool-rejected-and-unguarded", "tool-rejected-then-running", "tool-failed":
+				if prompts == 1 {
+					for _, name := range []string{"Read", "Bash", "ToolSearch"} {
+						msg := fmt.Sprintf("unknown tool: %q \u2014 check spelling", name)
+						if mode == "tool-failed" {
+							msg = "tool execution failed"
+						}
+						send(map[string]any{"method": "session/update", "params": map[string]any{"sessionId": p.sid, "update": map[string]any{
+							"sessionUpdate": "tool_call", "toolCallId": "call-" + name, "name": name, "rawInput": map[string]string{"item": "sample"},
+							"status": "failed", "kind": "other", "title": "Run " + name, "rawOutput": msg,
+							"content": []any{map[string]any{"type": "content", "content": map[string]string{"type": "text", "text": msg}}},
+						}}})
+					}
+					if mode == "tool-rejected-and-unguarded" {
+						toolCall(p.sid, "native", "read", nil, false)
+					}
+					if mode == "tool-rejected-then-running" {
+						send(map[string]any{"method": "session/update", "params": map[string]any{"sessionId": p.sid, "update": map[string]any{
+							"sessionUpdate": "tool_call_update", "toolCallId": "call-Read", "status": "in_progress",
+						}}})
+					}
+				}
 				p.answer = `{"text":"done"}`
 			case "model":
 				// The session, its model, and the thought level selected for it.

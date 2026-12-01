@@ -16,6 +16,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	acp "github.com/coder/acp-go-sdk"
 )
 
 // Tool guard.
@@ -235,6 +237,27 @@ func RunAgyHook(args []string, stdin io.Reader, stdout io.Writer) error {
 		decision = map[string]string{"decision": "allow"}
 	}
 	return nil
+}
+
+// agyRejectedUnknownTool matches the one-shot dispatcher rejection observed on agy 1.5.17.
+// A failed status alone is not sufficient: a tool can fail after executing.
+func agyRejectedUnknownTool(call *acp.SessionUpdateToolCall) bool {
+	if call.Status != acp.ToolCallStatusFailed || call.Kind != acp.ToolKindOther ||
+		call.Name == nil || *call.Name == "" || call.ToolCallId == "" ||
+		len(call.Locations) != 0 || len(call.Content) != 1 {
+		return false
+	}
+	name := *call.Name
+	if call.Title != "Run "+name {
+		return false
+	}
+	want := fmt.Sprintf("unknown tool: %q \u2014 check spelling", name)
+	var raw string
+	if json.Unmarshal(call.RawOutput, &raw) != nil || raw != want {
+		return false
+	}
+	content := call.Content[0].Content
+	return content != nil && content.Content.Text != nil && content.Content.Text.Text == want
 }
 
 // errUnguarded is why the Antigravity route stopped: agy ran a tool without asking the guard.
