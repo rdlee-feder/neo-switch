@@ -159,6 +159,45 @@ func TestACPKeepsToolExamplesAsText(t *testing.T) {
 	}
 }
 
+// A text answer with quotes the model did not escape is read as text, and streamed byte by byte it shows exactly that text: the quote that ends the string is the last one, before the closing brace. With a tool call after the text the quotes cannot be resolved, so it is a malformed tool call.
+func TestStrayQuotesInText(t *testing.T) {
+	for _, tc := range []struct{ answer, want string }{
+		{`{"text":"line one\nsay "hi""}`, "line one\nsay \"hi\""},
+		{`{"text":"He said "use \"x\" here", then left."}`, `He said "use "x" here", then left.`},
+		{"{\"text\":\"Run `grep \"foo\" a.go` and \"done\".\"}", "Run `grep \"foo\" a.go` and \"done\"."},
+		{`{"text":"a map {"k": "v"} inline"}`, `a map {"k": "v"} inline`},
+		{`{"text":"ends with a quote ""}`, `ends with a quote "`},
+		{"```json\n{\"text\":\"fenced \"quote\"\"}\n```", `fenced "quote"`},
+		{"{\"text\": \"spaced \"quote\" \" \n}", `spaced "quote" `},
+	} {
+		parts, exact, err := parseAnswer(tc.answer)
+		if err != nil || !exact || len(parts) != 1 || parts[0].Text != tc.want {
+			t.Errorf("%s: parts %#v, exact %v, err %v; want %q", tc.answer, parts, exact, err, tc.want)
+			continue
+		}
+		var d envelopeDecoder
+		var streamed string
+		for i := range len(tc.answer) {
+			streamed += d.feed(tc.answer[i : i+1])
+		}
+		rest, err := d.finish(acp.PromptResponse{StopReason: acp.StopReasonEndTurn})
+		for _, part := range rest {
+			streamed += part.Text
+		}
+		if err != nil || streamed != tc.want {
+			t.Errorf("%s: streamed %q, err %v; want %q", tc.answer, streamed, err, tc.want)
+		}
+	}
+	var malformed *malformedToolUseError
+	if _, _, err := parseAnswer(`{"text":"say "hi"","tool_use":{"name":"Read","input":{}}}`); !errors.As(err, &malformed) {
+		t.Errorf("text with a stray quote before a tool call: err %v, want a malformed tool call", err)
+	}
+	cut := `{"text":"say "hi`
+	if parts, exact, err := acpAnswerParts(cut, acp.PromptResponse{StopReason: acp.StopReasonMaxTokens}, nil); err != nil || exact || len(parts) != 1 || parts[0].Text != cut {
+		t.Errorf("cut-off text: parts %#v, exact %v, err %v; want it passed on as written", parts, exact, err)
+	}
+}
+
 // The streamed text of an envelope with stray backslashes is what parseAnswer reads, so nothing is lost or repeated at the end.
 func TestEnvelopeDecoderStreamsStrayBackslashes(t *testing.T) {
 	for _, answer := range []string{

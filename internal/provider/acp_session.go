@@ -88,24 +88,40 @@ type acpSession struct {
 	branch    string
 	idleSince time.Time
 
-	// toolCalls are the tool calls agy reported for the session, which the tool guard must have decided on.
+	// toolCalls holds the observed IDs. A false value means agy reported a terminal rejection before dispatch.
 	toolMu    sync.Mutex
 	toolCalls map[acp.ToolCallId]bool
 }
 
-func (s *acpSession) sawToolCall(id acp.ToolCallId) {
+func (s *acpSession) recordToolUpdate(update acp.SessionUpdate) {
+	call, change := update.ToolCall, update.ToolCallUpdate
+	if call == nil && change == nil {
+		return
+	}
 	s.toolMu.Lock()
 	defer s.toolMu.Unlock()
 	if s.toolCalls == nil {
 		s.toolCalls = map[acp.ToolCallId]bool{}
 	}
-	s.toolCalls[id] = true
+	if call != nil {
+		_, seen := s.toolCalls[call.ToolCallId]
+		s.toolCalls[call.ToolCallId] = seen || !agyRejectedUnknownTool(call)
+	} else {
+		// An update, even out of order, rules out a one-shot terminal rejection.
+		s.toolCalls[change.ToolCallId] = true
+	}
 }
 
 func (s *acpSession) toolCallCount() int {
 	s.toolMu.Lock()
 	defer s.toolMu.Unlock()
-	return len(s.toolCalls)
+	n := 0
+	for _, needsGuard := range s.toolCalls {
+		if needsGuard {
+			n++
+		}
+	}
+	return n
 }
 
 // historyKeys identifies every prefix of a conversation: keys[m] is the key of contents[:m]. A key covers what reaches the model: the text of each message, its attachments, its tool calls by ID and name, and its tool results with their IDs. Thought signatures, Claude Code's cache markers and the split of a text into blocks do not matter, so a model turn hashes the same whether NeoSwitch built it from agy's answer or translated it from the copy Claude Code sends back.

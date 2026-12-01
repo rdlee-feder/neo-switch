@@ -603,9 +603,7 @@ func (a *AntigravityACP) prompt(ctx context.Context, c *acpConn, s *acpSession, 
 	}
 	var watch errorLineWatch
 	c.subscribe(s.id, func(update acp.SessionUpdate) {
-		if call := update.ToolCall; call != nil {
-			s.sawToolCall(call.ToolCallId)
-		}
+		s.recordToolUpdate(update)
 		if chunk := update.AgentMessageChunk; chunk != nil && chunk.Content.Text != nil {
 			watch.feed(chunk.Content.Text.Text)
 		}
